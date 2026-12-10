@@ -2,381 +2,100 @@ import type mysql from "mysql2/promise";
 
 type Conn = mysql.Connection;
 
-/** Tout ce qui rattache un utilisateur a ses donnees, resolu une fois. */
-export interface GdprScope {
-  userUuid: string;
-  email: string;
-  orderUuids: string[];
-  paymentUuids: string[];
-  tradingAccountUuids: string[];
-  affiliationCodeUuids: string[];
-}
-
 /**
- * Un motif de conservation : la ligne doit survivre pour une raison legale
- * (livres comptables = 10 ans, art. L123-22 C. com.) ou parce que la
- * supprimer corromprait le dossier d'un tiers. Ne bloque jamais la demande :
- * fait basculer l'effacement en anonymisation, ce qui satisfait l'art. 17.
+ * Apercu de l'effacement RGPD. L'effacement lui-meme est fait par model-command
+ * (POST /user/:uuid/erasure), comme sur la plateforme support : une seule liste
+ * de tables et un seul ordre de suppression pour les deux outils.
+ * model-command recalcule ces motifs avant d'agir et refuse un mode qui ne colle pas.
  */
+export const HOLD_LABELS: Record<string, string> = {
+  payment: "Paiements non nuls (pieces comptables, 10 ans)",
+  funded_activation_paid: "Frais d'activation Funded payes",
+  back_to_funded_paid: "Back to Funded payes",
+  boost_paid: "Boosts payes en argent",
+  box_order_paid: "Mystery Boxes payees en argent",
+  payout_sent: "Payouts approuves ou payes",
+  commission_settled: "Commissions d'affiliation versees",
+  referral_orders: "Commandes de filleuls passees avec son code",
+  promo_used_by_others: "Ses codes promo utilises par d'autres clients",
+};
+
 export interface GdprHold {
   reason: string;
-  detail: string;
+  count: number;
 }
 
-const REDACTED = "[RGPD-EFFACE]";
-
-/** Les tables optionnelles varient entre prod et staging : on sonde avant. */
-export async function listTables(conn: Conn): Promise<Set<string>> {
-  const [rows] = await conn.execute(
-    `SELECT TABLE_NAME as t FROM information_schema.TABLES
-     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'`,
-    []
+async function listTables(conn: Conn): Promise<Set<string>> {
+  const [rows] = await conn.query(
+    `SELECT table_name AS t FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`
   );
   return new Set((rows as { t: string }[]).map((r) => r.t));
 }
 
-export async function buildScope(conn: Conn, userUuid: string, email: string): Promise<GdprScope> {
-  const [orders] = await conn.execute(
-    `SELECT BIN_TO_UUID(order_uuid) as o, BIN_TO_UUID(payment_uuid) as p
-     FROM orders WHERE user_uuid = UUID_TO_BIN(?)`,
-    [userUuid]
-  );
-  const orderRows = orders as { o: string; p: string | null }[];
-
-  const [tas] = await conn.execute(
-    `SELECT BIN_TO_UUID(ta.trading_account_uuid) as ta
-     FROM trading_account ta
-     JOIN orders o ON o.order_uuid = ta.order_uuid
-     WHERE o.user_uuid = UUID_TO_BIN(?)`,
-    [userUuid]
-  );
-
-  const [codes] = await conn.execute(
-    `SELECT BIN_TO_UUID(affiliation_code_uuid) as ac
-     FROM affiliation_code WHERE owner_uuid = UUID_TO_BIN(?)`,
-    [userUuid]
-  );
-
-  return {
-    userUuid,
-    email,
-    orderUuids: orderRows.map((r) => r.o),
-    paymentUuids: orderRows.map((r) => r.p).filter((p): p is string => !!p),
-    tradingAccountUuids: (tas as { ta: string }[]).map((r) => r.ta),
-    affiliationCodeUuids: (codes as { ac: string }[]).map((r) => r.ac),
-  };
-}
-
 async function count(conn: Conn, sql: string, params: unknown[]): Promise<number> {
-  const [rows] = await conn.execute(sql, params);
-  return (rows as { n: number }[])[0].n;
+  const [rows] = await conn.query(sql, params);
+  return Number((rows as { n: number }[])[0].n);
 }
 
-const placeholders = (list: string[]) => list.map(() => "UUID_TO_BIN(?)").join(",");
-
-// Une archive se rattache au client par son email ou par un de ses comptes de trading.
-const archiveWhere = (scope: GdprScope) =>
-  scope.tradingAccountUuids.length === 0
-    ? "email = ?"
-    : `(email = ? OR trading_account_uuid IN (${placeholders(scope.tradingAccountUuids)}))`;
-const archiveParams = (scope: GdprScope) => [scope.email, ...scope.tradingAccountUuids];
-
-// Tables filles sans user_uuid : rattachees via leur parent (un seul parametre, le user_uuid).
-const ORDER_OF_USER = "order_uuid IN (SELECT order_uuid FROM orders WHERE user_uuid = UUID_TO_BIN(?))";
-const PROMO_OF_USER = "promo_uuid IN (SELECT promo_uuid FROM promo WHERE user_uuid = UUID_TO_BIN(?))";
-const PAYMENT_ATTEMPT_OF_USER =
-  "merchant_reference_id IN (SELECT merchant_reference_id FROM payment_session WHERE user_uuid = UUID_TO_BIN(?))";
-
-export async function detectHolds(
-  conn: Conn,
-  scope: GdprScope,
-  tables: Set<string>
-): Promise<GdprHold[]> {
-  const holds: GdprHold[] = [];
-
-  if (scope.paymentUuids.length > 0) {
-    const [rows] = await conn.execute(
-      `SELECT COUNT(*) as n, COALESCE(SUM(price), 0) as total FROM payment
-       WHERE payment_uuid IN (${placeholders(scope.paymentUuids)}) AND price > 0`,
-      scope.paymentUuids
-    );
-    const r = (rows as { n: number; total: number }[])[0];
-    if (r.n > 0) {
-      holds.push({
-        reason: "Comptabilite",
-        detail: `${r.n} paiement(s) non nuls (${r.total} EUR) - piece comptable, conservation 10 ans`,
-      });
-    }
+export async function getGdprHolds(conn: Conn, userUuid: string): Promise<GdprHold[]> {
+  const present = await listTables(conn);
+  const ofUser = "UUID_TO_BIN(?)";
+  const promosOfUser = `SELECT promo_uuid FROM promo WHERE user_uuid = ${ofUser}`;
+  const checks: [reason: string, table: string, sql: string, params: unknown[]][] = [
+    ["payment", "payment", `SELECT COUNT(*) AS n FROM payment WHERE price > 0 AND payment_uuid IN (SELECT payment_uuid FROM orders WHERE user_uuid = ${ofUser})`, [userUuid]],
+    ["funded_activation_paid", "funded_activation", `SELECT COUNT(*) AS n FROM funded_activation WHERE user_uuid = ${ofUser} AND status = 'paid' AND amount > 0`, [userUuid]],
+    ["back_to_funded_paid", "back_to_funded", `SELECT COUNT(*) AS n FROM back_to_funded WHERE user_uuid = ${ofUser} AND status = 'paid' AND amount > 0`, [userUuid]],
+    ["boost_paid", "challenge_boost", `SELECT COUNT(*) AS n FROM challenge_boost WHERE user_uuid = ${ofUser} AND money_cents > 0`, [userUuid]],
+    ["box_order_paid", "mystery_box_order", `SELECT COUNT(*) AS n FROM mystery_box_order WHERE user_uuid = ${ofUser} AND money_cents > 0 AND paid_at IS NOT NULL`, [userUuid]],
+    ["payout_sent", "payout_request", `SELECT COUNT(*) AS n FROM payout_request WHERE user_uuid = ${ofUser} AND status IN ('approved', 'paid')`, [userUuid]],
+    ["commission_settled", "affiliation_settlement", `SELECT COUNT(*) AS n FROM affiliation_settlement WHERE owner_uuid = ${ofUser}`, [userUuid]],
+    [
+      "referral_orders",
+      "orders",
+      `SELECT COUNT(*) AS n FROM orders WHERE user_uuid <> ${ofUser} AND affiliation_code_uuid IN (SELECT affiliation_code_uuid FROM affiliation_code WHERE owner_uuid = ${ofUser})`,
+      [userUuid, userUuid],
+    ],
+    [
+      "promo_used_by_others",
+      "orders",
+      `SELECT COUNT(*) AS n FROM orders WHERE user_uuid <> ${ofUser} AND (promo_uuid IN (${promosOfUser}) OR code_promo_uuid IN (${promosOfUser}))`,
+      [userUuid, userUuid, userUuid],
+    ],
+    ["promo_used_by_others", "used_promo", `SELECT COUNT(*) AS n FROM used_promo WHERE user_uuid <> ${ofUser} AND promo_uuid IN (${promosOfUser})`, [userUuid, userUuid]],
+    ["promo_used_by_others", "mystery_box_order", `SELECT COUNT(*) AS n FROM mystery_box_order WHERE user_uuid <> ${ofUser} AND promo_uuid IN (${promosOfUser})`, [userUuid, userUuid]],
+    ["promo_used_by_others", "level_reward", `SELECT COUNT(*) AS n FROM level_reward WHERE user_uuid <> ${ofUser} AND promo_uuid IN (${promosOfUser})`, [userUuid, userUuid]],
+  ];
+  const counts = new Map<string, number>();
+  for (const [reason, table, sql, params] of checks) {
+    if (!present.has(table)) continue;
+    const n = await count(conn, sql, params);
+    if (n > 0) counts.set(reason, (counts.get(reason) ?? 0) + n);
   }
-
-  const payouts = await count(
-    conn,
-    `SELECT COUNT(*) as n FROM payout_request
-     WHERE user_uuid = UUID_TO_BIN(?) AND status IN ('approved', 'paid')`,
-    [scope.userUuid]
-  );
-  if (payouts > 0) {
-    holds.push({ reason: "Payout", detail: `${payouts} payout(s) approuve(s)/paye(s) - flux financier sortant` });
-  }
-
-  if (scope.affiliationCodeUuids.length > 0) {
-    const refs = await count(
-      conn,
-      `SELECT COUNT(*) as n FROM orders
-       WHERE affiliation_code_uuid IN (${placeholders(scope.affiliationCodeUuids)})`,
-      scope.affiliationCodeUuids
-    );
-    if (refs > 0) {
-      holds.push({
-        reason: "Affiliation",
-        detail: `${refs} commande(s) de filleuls rattachees a son code - supprimer casserait leur historique`,
-      });
-    }
-  }
-
-  if (tables.has("affiliation_settlement")) {
-    const settled = await count(
-      conn,
-      `SELECT COUNT(*) as n FROM affiliation_settlement WHERE owner_uuid = UUID_TO_BIN(?)`,
-      [scope.userUuid]
-    );
-    if (settled > 0) {
-      holds.push({ reason: "Commission", detail: `${settled} reglement(s) de commission verses - piece comptable` });
-    }
-  }
-
-  return holds;
+  return [...counts].map(([reason, n]) => ({ reason, count: n }));
 }
 
-export async function inventory(
-  conn: Conn,
-  scope: GdprScope,
-  tables: Set<string>
-): Promise<Record<string, number>> {
-  const c: Record<string, number> = {};
-  const u = [scope.userUuid];
-
-  c["user"] = await count(conn, `SELECT COUNT(*) as n FROM user WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  c["registration"] = await count(conn, `SELECT COUNT(*) as n FROM registration WHERE email = ?`, [scope.email]);
-  c["tokens"] = await count(conn, `SELECT COUNT(*) as n FROM tokens WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  c["orders"] = await count(conn, `SELECT COUNT(*) as n FROM orders WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  c["promo"] = await count(conn, `SELECT COUNT(*) as n FROM promo WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  c["used_promo"] = await count(conn, `SELECT COUNT(*) as n FROM used_promo WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  c["payout_request"] = await count(conn, `SELECT COUNT(*) as n FROM payout_request WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  c["funded_activation"] = await count(conn, `SELECT COUNT(*) as n FROM funded_activation WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  c["affiliation_code"] = await count(conn, `SELECT COUNT(*) as n FROM affiliation_code WHERE owner_uuid = UUID_TO_BIN(?)`, u);
-  c["archive"] = await count(conn, `SELECT COUNT(*) as n FROM archive WHERE ${archiveWhere(scope)}`, archiveParams(scope));
-
-  if (tables.has("contest_entry"))
-    c["contest_entry"] = await count(conn, `SELECT COUNT(*) as n FROM contest_entry WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  if (tables.has("payment_session"))
-    c["payment_session"] = await count(conn, `SELECT COUNT(*) as n FROM payment_session WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  if (tables.has("payment_attempt"))
-    c["payment_attempt"] = await count(conn, `SELECT COUNT(*) as n FROM payment_attempt WHERE ${PAYMENT_ATTEMPT_OF_USER}`, u);
-  if (tables.has("back_to_funded"))
-    c["back_to_funded"] = await count(conn, `SELECT COUNT(*) as n FROM back_to_funded WHERE user_uuid = UUID_TO_BIN(?)`, u);
-  if (tables.has("promo_reward"))
-    c["promo_reward"] = await count(conn, `SELECT COUNT(*) as n FROM promo_reward WHERE ${PROMO_OF_USER}`, u);
-  if (tables.has("promo_scope"))
-    c["promo_scope"] = await count(conn, `SELECT COUNT(*) as n FROM promo_scope WHERE ${PROMO_OF_USER}`, u);
-  if (tables.has("order_options"))
-    c["order_options"] = await count(conn, `SELECT COUNT(*) as n FROM order_options WHERE ${ORDER_OF_USER}`, u);
-  if (tables.has("broker_accounts"))
-    c["broker_accounts"] = await count(conn, `SELECT COUNT(*) as n FROM broker_accounts WHERE user_id = UUID_TO_BIN(?)`, u);
-  if (tables.has("affiliation_settlement"))
-    c["affiliation_settlement"] = await count(conn, `SELECT COUNT(*) as n FROM affiliation_settlement WHERE owner_uuid = UUID_TO_BIN(?)`, u);
-
-  // Comptes lus en base, pas deduits de la taille du scope : l'inventaire doit
-  // rester honnete meme rappele apres une suppression.
-  c["payment"] =
-    scope.paymentUuids.length === 0
-      ? 0
-      : await count(
-          conn,
-          `SELECT COUNT(*) as n FROM payment WHERE payment_uuid IN (${placeholders(scope.paymentUuids)})`,
-          scope.paymentUuids
-        );
-
-  const ta = scope.tradingAccountUuids;
-  c["trading_account"] =
-    ta.length === 0
-      ? 0
-      : await count(
-          conn,
-          `SELECT COUNT(*) as n FROM trading_account WHERE trading_account_uuid IN (${placeholders(ta)})`,
-          ta
-        );
-
-  if (ta.length > 0) {
-    const ph = placeholders(ta);
-    c["trade_history"] = await count(conn, `SELECT COUNT(*) as n FROM trade_history WHERE trading_account_uuid IN (${ph})`, ta);
-    c["positions"] = await count(conn, `SELECT COUNT(*) as n FROM positions WHERE trading_account_uuid IN (${ph})`, ta);
-    c["trading_account_last_balance_and_equity"] = await count(
-      conn,
-      `SELECT COUNT(*) as n FROM trading_account_last_balance_and_equity WHERE trading_account_uuid IN (${ph})`,
-      ta
-    );
-    c["trading_account_options"] = await count(
-      conn,
-      `SELECT COUNT(*) as n FROM trading_account_options WHERE trading_account_uuid IN (${ph})`,
-      ta
-    );
-  } else {
-    c["trade_history"] = 0;
-    c["positions"] = 0;
-    c["trading_account_last_balance_and_equity"] = 0;
-    c["trading_account_options"] = 0;
+/** Ce que le client possede, par famille ; model-command liste ensuite chaque table touchee. */
+export async function getGdprInventory(conn: Conn, userUuid: string): Promise<[label: string, count: number][]> {
+  const present = await listTables(conn);
+  const lines: [label: string, table: string, sql: string][] = [
+    ["Commandes", "orders", `SELECT COUNT(*) AS n FROM orders WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Comptes de trading", "trading_account", `SELECT COUNT(*) AS n FROM trading_account WHERE order_uuid IN (SELECT order_uuid FROM orders WHERE user_uuid = UUID_TO_BIN(?))`],
+    ["Payouts", "payout_request", `SELECT COUNT(*) AS n FROM payout_request WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Mouvements XP", "xp_transaction", `SELECT COUNT(*) AS n FROM xp_transaction WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Mouvements WeGetCoins", "wegetcoin_transaction", `SELECT COUNT(*) AS n FROM wegetcoin_transaction WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Mystery Boxes", "mystery_box", `SELECT COUNT(*) AS n FROM mystery_box WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Bons de boost", "boost_voucher", `SELECT COUNT(*) AS n FROM boost_voucher WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Certificats", "certificate", `SELECT COUNT(*) AS n FROM certificate WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Boosts", "challenge_boost", `SELECT COUNT(*) AS n FROM challenge_boost WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Codes promo a son nom", "promo", `SELECT COUNT(*) AS n FROM promo WHERE user_uuid = UUID_TO_BIN(?)`],
+    ["Codes d'affiliation", "affiliation_code", `SELECT COUNT(*) AS n FROM affiliation_code WHERE owner_uuid = UUID_TO_BIN(?)`],
+    ["Livraisons Futures", "futures_order_delivery", `SELECT COUNT(*) AS n FROM futures_order_delivery WHERE user_uuid = UUID_TO_BIN(?)`],
+  ];
+  const inventory: [string, number][] = [];
+  for (const [label, table, sql] of lines) {
+    if (!present.has(table)) continue;
+    const n = await count(conn, sql, [userUuid]);
+    if (n > 0) inventory.push([label, n]);
   }
-
-  return c;
-}
-
-/** Les logins MT5/cTrader a supprimer a la main cote broker apres coup. */
-export async function getBrokerLoginsToPurge(
-  conn: Conn,
-  scope: GdprScope,
-  tables: Set<string>
-): Promise<string[]> {
-  const logins: string[] = [];
-
-  if (scope.tradingAccountUuids.length > 0) {
-    const [rows] = await conn.execute(
-      `SELECT ctrader_trading_account as login FROM trading_account
-       WHERE trading_account_uuid IN (${placeholders(scope.tradingAccountUuids)})
-         AND ctrader_trading_account IS NOT NULL AND ctrader_trading_account > 0`,
-      scope.tradingAccountUuids
-    );
-    for (const r of rows as { login: number }[]) logins.push(String(r.login));
-  }
-
-  if (tables.has("broker_accounts")) {
-    const [rows] = await conn.execute(
-      `SELECT broker_name, login FROM broker_accounts WHERE user_id = UUID_TO_BIN(?)`,
-      [scope.userUuid]
-    );
-    for (const r of rows as { broker_name: string; login: string }[]) {
-      logins.push(`${r.broker_name}:${r.login}`);
-    }
-  }
-
-  return [...new Set(logins)];
-}
-
-/** Suppression physique. Ordre impose par les contraintes FK. */
-export async function erase(conn: Conn, scope: GdprScope, tables: Set<string>): Promise<string[]> {
-  const applied: string[] = [];
-  const run = async (label: string, sql: string, params: unknown[]) => {
-    const [res] = await conn.execute(sql, params);
-    const n = (res as mysql.ResultSetHeader).affectedRows;
-    if (n > 0) applied.push(`${label}: ${n}`);
-  };
-
-  const ta = scope.tradingAccountUuids;
-  if (ta.length > 0) {
-    const ph = placeholders(ta);
-    await run("trading_account_last_balance_and_equity", `DELETE FROM trading_account_last_balance_and_equity WHERE trading_account_uuid IN (${ph})`, ta);
-    await run("trading_account_options", `DELETE FROM trading_account_options WHERE trading_account_uuid IN (${ph})`, ta);
-    await run("trade_history", `DELETE FROM trade_history WHERE trading_account_uuid IN (${ph})`, ta);
-    await run("positions", `DELETE FROM positions WHERE trading_account_uuid IN (${ph})`, ta);
-  }
-
-  if (tables.has("contest_entry"))
-    await run("contest_entry", `DELETE FROM contest_entry WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  if (tables.has("broker_accounts"))
-    await run("broker_accounts", `DELETE FROM broker_accounts WHERE user_id = UUID_TO_BIN(?)`, [scope.userUuid]);
-  await run("archive", `DELETE FROM archive WHERE ${archiveWhere(scope)}`, archiveParams(scope));
-  await run("payout_request", `DELETE FROM payout_request WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-
-  if (ta.length > 0) {
-    await run("trading_account", `DELETE FROM trading_account WHERE trading_account_uuid IN (${placeholders(ta)})`, ta);
-  }
-
-  await run("funded_activation", `DELETE FROM funded_activation WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  if (tables.has("order_options"))
-    await run("order_options", `DELETE FROM order_options WHERE ${ORDER_OF_USER}`, [scope.userUuid]);
-  await run("orders", `DELETE FROM orders WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-
-  if (scope.paymentUuids.length > 0) {
-    await run("payment", `DELETE FROM payment WHERE payment_uuid IN (${placeholders(scope.paymentUuids)})`, scope.paymentUuids);
-  }
-  if (tables.has("payment_attempt"))
-    await run("payment_attempt", `DELETE FROM payment_attempt WHERE ${PAYMENT_ATTEMPT_OF_USER}`, [scope.userUuid]);
-  if (tables.has("payment_session"))
-    await run("payment_session", `DELETE FROM payment_session WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-
-  await run("used_promo", `DELETE FROM used_promo WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  if (tables.has("promo_reward"))
-    await run("promo_reward", `DELETE FROM promo_reward WHERE ${PROMO_OF_USER}`, [scope.userUuid]);
-  if (tables.has("promo_scope"))
-    await run("promo_scope", `DELETE FROM promo_scope WHERE ${PROMO_OF_USER}`, [scope.userUuid]);
-  await run("promo", `DELETE FROM promo WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  // Filleuls inscrits sans commande (sinon motif Affiliation) : on detache le code.
-  if (scope.affiliationCodeUuids.length > 0) {
-    const codes = scope.affiliationCodeUuids;
-    await run("registration (code parrain detache)", `UPDATE registration SET used_affiliation_code = NULL WHERE used_affiliation_code IN (${placeholders(codes)})`, codes);
-    await run("user (code parrain detache)", `UPDATE user SET used_affiliation_code = NULL WHERE used_affiliation_code IN (${placeholders(codes)})`, codes);
-  }
-  await run("affiliation_code",`DELETE FROM affiliation_code WHERE owner_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  if (tables.has("back_to_funded"))
-    await run("back_to_funded", `DELETE FROM back_to_funded WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  await run("tokens", `DELETE FROM tokens WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  await run("registration", `DELETE FROM registration WHERE email = ?`, [scope.email]);
-  await run("user", `DELETE FROM user WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-
-  return applied;
-}
-
-/**
- * Garde les lignes a valeur comptable, detruit l'identite.
- * birthday / nationality_uuid / gender_uuid sont NOT NULL : on neutralise
- * au lieu de nullifier.
- */
-export async function anonymize(conn: Conn, scope: GdprScope, tables: Set<string>): Promise<string[]> {
-  const applied: string[] = [];
-  const run = async (label: string, sql: string, params: unknown[]) => {
-    const [res] = await conn.execute(sql, params);
-    const n = (res as mysql.ResultSetHeader).affectedRows;
-    if (n > 0) applied.push(`${label}: ${n}`);
-  };
-
-  const tombstone = `rgpd-${scope.userUuid.slice(0, 8)}@supprime.invalid`;
-
-  await run(
-    "user",
-    `UPDATE user SET email = ?, firstname = ?, lastname = ?, phone_number = '',
-       birthday = '1970-01-01', address = '', postal_code = '', city = '',
-       hashed_password = '', provider_id = '', valid = 0
-     WHERE user_uuid = UUID_TO_BIN(?)`,
-    [tombstone, REDACTED, REDACTED, scope.userUuid]
-  );
-  await run("registration", `UPDATE registration SET email = ? WHERE email = ?`, [tombstone, scope.email]);
-  await run("archive", `UPDATE archive SET email = ?, name = ? WHERE email = ?`, [tombstone, REDACTED, scope.email]);
-  await run(
-    "payout_request",
-    `UPDATE payout_request SET first_name = ?, last_name = ?, postal_address = ?,
-       iban = NULL, wallet_address = NULL
-     WHERE user_uuid = UUID_TO_BIN(?)`,
-    [REDACTED, REDACTED, REDACTED, scope.userUuid]
-  );
-  if (tables.has("broker_accounts"))
-    await run("broker_accounts", `UPDATE broker_accounts SET password = '', active = 0 WHERE user_id = UUID_TO_BIN(?)`, [scope.userUuid]);
-
-  // Surface d'auth et de paiement : aucune valeur comptable, on supprime.
-  await run("tokens", `DELETE FROM tokens WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-  if (tables.has("payment_attempt"))
-    await run("payment_attempt", `DELETE FROM payment_attempt WHERE ${PAYMENT_ATTEMPT_OF_USER}`, [scope.userUuid]);
-  if (tables.has("payment_session"))
-    await run("payment_session", `DELETE FROM payment_session WHERE user_uuid = UUID_TO_BIN(?)`, [scope.userUuid]);
-
-  return applied;
-}
-
-export async function userStillExists(conn: Conn, userUuid: string): Promise<boolean> {
-  const n = await count(conn, `SELECT COUNT(*) as n FROM user WHERE user_uuid = UUID_TO_BIN(?)`, [userUuid]);
-  return n > 0;
-}
-
-export async function emailStillExists(conn: Conn, email: string): Promise<boolean> {
-  const n = await count(conn, `SELECT COUNT(*) as n FROM user WHERE email = ?`, [email]);
-  return n > 0;
+  return inventory;
 }

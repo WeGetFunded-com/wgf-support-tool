@@ -1,27 +1,30 @@
-import { select, input } from "@inquirer/prompts";
 import type { DatabaseSession } from "../db.js";
 import * as gdprQ from "../queries/gdpr.queries.js";
-import * as auditLogQ from "../queries/audit-log.queries.js";
+import { eraseUser, ErasureRefused, type ErasureMode } from "../model-command-client.js";
 import * as ui from "../ui.js";
 import { searchUserPrompt, confirmProductionAction } from "../utils/prompts.js";
 import { renderKeyValue, renderTable } from "../utils/table.js";
 
+const ACTION_LABELS: Record<string, string> = {
+  delete: "supprimees",
+  anonymize: "anonymisees",
+  detach_referral: "code parrain detache",
+  detach_own_code: "code parrain detache",
+};
+
 /**
- * Suppression totale RGPD (art. 17 - droit a l'effacement).
+ * Suppression totale RGPD (art. 17 - droit a l'effacement), faite par model-command
+ * comme sur la plateforme support : memes tables, meme ordre, meme trace d'audit.
  *
- * Deux modes. L'outil detecte seul les motifs de conservation (comptabilite,
- * payouts, filleuls) et propose l'anonymisation quand un effacement physique
- * detruirait des pieces a conserver. L'anonymisation satisfait l'art. 17 :
- * la ligne comptable survit, l'identite disparait.
+ * Le mode suit les motifs de conservation : effacement complet s'il n'y en a aucun,
+ * sinon anonymisation (la ligne comptable survit, l'identite disparait), ce qui
+ * satisfait l'art. 17. model-command refuse tout autre choix.
  */
 export async function gdprErase(session: DatabaseSession): Promise<void> {
-  const { connection: conn, env, operator } = session;
+  const { connection: conn, env, operator, config } = session;
 
   const user = await searchUserPrompt(conn);
   if (!user) return;
-
-  const tables = await gdprQ.listTables(conn);
-  const scope = await gdprQ.buildScope(conn, user.user_uuid, user.email);
 
   ui.sectionHeader("Personne concernee");
   renderKeyValue({
@@ -29,80 +32,30 @@ export async function gdprErase(session: DatabaseSession): Promise<void> {
     "Nom": `${user.firstname} ${user.lastname}`.trim(),
     "CTID": String(user.CTID),
     "UUID": user.user_uuid,
-    "Telephone": user.phone_number || "-",
-    "Ville": user.city || "-",
   });
 
-  const counts = await gdprQ.inventory(conn, scope, tables);
-  const present = Object.entries(counts).filter(([, n]) => n > 0);
-
+  const inventory = await gdprQ.getGdprInventory(conn, user.user_uuid);
   ui.sectionHeader("Donnees rattachees");
-  if (present.length === 0) {
-    ui.info("Aucune donnee rattachee.");
+  if (inventory.length === 0) {
+    ui.info("Aucune commande, aucun compte, aucune donnee de gamification.");
   } else {
-    renderTable(
-      ["Table", "Lignes"],
-      present.map(([table, n]) => [table, String(n)])
-    );
+    renderTable(["Donnees", "Lignes"], inventory.map(([label, n]) => [label, String(n)]));
   }
 
-  const holds = await gdprQ.detectHolds(conn, scope, tables);
-
+  const holds = await gdprQ.getGdprHolds(conn, user.user_uuid);
   ui.sectionHeader("Motifs de conservation");
   if (holds.length === 0) {
-    ui.success("Aucun motif : l'effacement physique est possible sans risque.");
+    ui.success("Aucun motif : effacement complet.");
   } else {
-    ui.warn(`${holds.length} motif(s) detecte(s) - un effacement physique detruirait des pieces a conserver :`);
-    renderTable(["Motif", "Detail"], holds.map((h) => [h.reason, h.detail]));
+    ui.warn(`${holds.length} motif(s) : des donnees doivent etre conservees, le client sera anonymise.`);
+    renderTable(["Motif", "Lignes"], holds.map((h) => [gdprQ.HOLD_LABELS[h.reason] ?? h.reason, String(h.count)]));
   }
 
-  const recommended = holds.length === 0 ? "erase" : "anonymize";
-
-  const mode = await select<"erase" | "anonymize" | "cancel">({
-    message: "Mode de traitement :",
-    default: recommended,
-    choices: [
-      {
-        name:
-          "Effacement total (suppression physique)" +
-          (recommended === "erase" ? " — recommande" : " — DANGER : detruit des pieces comptables"),
-        value: "erase",
-      },
-      {
-        name:
-          "Anonymisation (garde les lignes comptables, detruit l'identite)" +
-          (recommended === "anonymize" ? " — recommande" : ""),
-        value: "anonymize",
-      },
-      { name: "Annuler", value: "cancel" },
-    ],
-  });
-
-  if (mode === "cancel") {
-    ui.info("Action annulee.");
-    return;
-  }
-
-  if (mode === "erase" && holds.length > 0) {
-    ui.warn("Vous forcez l'effacement physique malgre des motifs de conservation.");
-    ui.warn("Cela detruit des pieces comptables. N'y allez pas sans avis juridique.");
-    const ack = await input({
-      message: 'Tapez "JE SAIS" pour passer outre (ou Entree pour annuler) :',
-    });
-    if (ack.trim() !== "JE SAIS") {
-      ui.info("Action annulee.");
-      return;
-    }
-  }
-
-  // Les logins broker sont lus avant la suppression : apres, la trace a disparu.
-  const brokerLogins = await gdprQ.getBrokerLoginsToPurge(conn, scope, tables);
-
-  const totalRows = present.reduce((sum, [, n]) => sum + n, 0);
+  const mode: ErasureMode = holds.length === 0 ? "erase" : "anonymize";
   const description =
     mode === "erase"
-      ? `EFFACEMENT TOTAL RGPD de ${user.email} (${totalRows} lignes sur ${present.length} tables, IRREVERSIBLE)`
-      : `Anonymisation RGPD de ${user.email} (identite detruite, lignes comptables conservees)`;
+      ? `EFFACEMENT COMPLET RGPD de ${user.email} (toutes ses donnees, compte compris, IRREVERSIBLE)`
+      : `ANONYMISATION RGPD de ${user.email} (identite, gamification et sessions supprimees ; commandes, paiements et payouts gardes sans identite, IRREVERSIBLE)`;
 
   const confirmed = await confirmProductionAction(env, description);
   if (!confirmed) {
@@ -110,67 +63,36 @@ export async function gdprErase(session: DatabaseSession): Promise<void> {
     return;
   }
 
-  await conn.beginTransaction();
+  let result;
   try {
-    const applied =
-      mode === "erase"
-        ? await gdprQ.erase(conn, scope, tables)
-        : await gdprQ.anonymize(conn, scope, tables);
-
-    await auditLogQ.insertAuditLog(
-      conn,
-      mode === "erase" ? "GDPR_ERASURE" : "GDPR_ANONYMIZATION",
-      "user",
-      user.user_uuid,
-      {
-        article: "RGPD art.17",
-        ctid: user.CTID,
-        rows: counts,
-        legal_holds: holds,
-        forced_despite_holds: mode === "erase" && holds.length > 0,
-        applied,
-        broker_logins_to_purge: brokerLogins,
-      },
-      operator,
-      env
-    );
-
-    // Verification avant commit : rien ne doit survivre a un effacement,
-    // et plus aucun email en clair apres une anonymisation.
-    if (mode === "erase") {
-      if (await gdprQ.userStillExists(conn, user.user_uuid)) {
-        throw new Error("Verification post-suppression : la ligne user survit.");
-      }
-    } else if (await gdprQ.emailStillExists(conn, user.email)) {
-      throw new Error("Verification post-anonymisation : l'email survit.");
-    }
-
-    await conn.commit();
-
-    ui.success(
-      mode === "erase"
-        ? `Donnees de ${user.email} effacees definitivement.`
-        : `Donnees de ${user.email} anonymisees.`
-    );
-    if (applied.length > 0) {
-      renderTable(
-        ["Table", "Lignes"],
-        applied.map((a) => {
-          const [table, n] = a.split(": ");
-          return [table, n];
-        })
-      );
-    }
+    result = await eraseUser(config, env, operator, user.user_uuid, user.email, mode);
   } catch (err) {
-    await conn.rollback();
-    ui.error("Rollback : aucune modification appliquee.");
+    if (err instanceof ErasureRefused) {
+      ui.error(`Refuse, rien n'a ete modifie : ${err.message}`);
+      return;
+    }
+    ui.error("Echec : model-command annule toute la transaction, rien n'a ete modifie.");
     throw err;
   }
 
+  const rows = result.tables.reduce((sum, t) => sum + t.rows, 0);
+  ui.success(
+    mode === "erase"
+      ? `Client efface : ${rows} ligne(s) supprimee(s).`
+      : `Client anonymise : ${rows} ligne(s) modifiee(s) ou supprimee(s).`
+  );
+  if (result.tables.length > 0) {
+    renderTable(
+      ["Table", "Lignes"],
+      result.tables.map((t) => [t.table, `${ACTION_LABELS[t.action] ?? t.action} : ${t.rows}`])
+    );
+  }
+  ui.info("Trace ecrite par model-command dans le journal d'audit.");
+
   // La base ne suffit pas : ces systemes gardent la donnee de leur cote.
   ui.sectionHeader("A traiter hors base");
-  if (brokerLogins.length > 0) {
-    ui.warn(`MT5 / cTrader : supprimer le(s) compte(s) ${brokerLogins.join(", ")} cote serveur broker.`);
+  if (result.broker_logins.length > 0) {
+    ui.warn(`MT5 / cTrader : supprimer le(s) compte(s) ${result.broker_logins.join(", ")} cote serveur broker.`);
   } else {
     ui.info("MT5 / cTrader : aucun compte broker rattache.");
   }
